@@ -5,12 +5,13 @@ from pathlib import Path
 import h5py
 import numpy as np
 import sapien
-ROOT=Path('/data/jaka-vla');REPO=ROOT/'repos/RoboTwin'
-sys.path[:0]=[str(ROOT),str(REPO)];os.chdir(REPO)
+ROOT=Path('/data/jaka-vla');CODE_ROOT=Path(__file__).resolve().parent.parent;REPO=ROOT/'repos/RoboTwin'
+sys.path[:0]=[str(CODE_ROOT),str(ROOT),str(REPO)];os.chdir(REPO)
 from scripts.eval_policy_xpolicylab import load_task_args,class_decorator
 from envs.utils.images_to_video import images_to_video
 from XPolicyLab.utils.process_data import get_robot_action_dim_info
 from jaka_vla.control import ActionLayout,BoundedJointServo,ChunkContinuity
+from jaka_vla.adaptive_replan import AdaptiveReplanConfig,AdaptiveReplanScheduler,LatencyAwareChunkContinuity
 from jaka_vla.grasp_monitor import EmptyGraspMonitor
 from jaka_vla.identity import physical_rig_hash
 from jaka_vla.review_video import ReviewVideo
@@ -52,6 +53,10 @@ def main():
     p.add_argument('--policy-label',default='SmolVLA')
     p.add_argument('--rig-config',type=Path,default=ROOT/'configs/robots/dual_zu7.json')
     p.add_argument('--scene-spec',type=Path)
+    p.add_argument('--replan-mode',choices=['fixed','adaptive'],default='fixed')
+    p.add_argument('--k-critical',type=int,default=8)
+    p.add_argument('--k-min',type=int,default=4)
+    p.add_argument('--sim-latency-steps',type=int,default=0)
     args=p.parse_args()
     args.output=ROOT/args.output
     if args.expert_hdf5:args.expert_hdf5=ROOT/args.expert_hdf5
@@ -103,7 +108,10 @@ def main():
             contacts={}
             servo=BoundedJointServo(measured,limits_for(r),layout,dt=dt,vmax=rig['joint_velocity_limit_rad_s'],
                 amax=rig['joint_acceleration_limit_rad_s2'],gripper_rate=rig['gripper_rate_per_s'],omega=rig['tracking_frequency_rad_s'])
-            continuity=ChunkContinuity(layout,args.blend_steps)
+            use_adaptive=(args.replan_mode=='adaptive' or args.sim_latency_steps>0)
+            continuity=LatencyAwareChunkContinuity(layout,args.blend_steps,latency_steps=args.sim_latency_steps) if use_adaptive else ChunkContinuity(layout,args.blend_steps)
+            scheduler=AdaptiveReplanScheduler(layout,AdaptiveReplanConfig(k_cruise=args.k,k_critical=args.k_critical,k_min=args.k_min)) if args.replan_mode=='adaptive' else None
+            pending_chunk=None;pending_apply_step=None;last_clipped=None
             empty_monitor=EmptyGraspMonitor(layout.gripper_indices,dt=1/rig['control_hz'])
             if conn:
                 conn.send({'op':'reset','seed':seed,'robot_id':args.robot_id,'urdf_sha256':urdf_sha,'rig':rig});mode=conn.recv()
@@ -140,15 +148,33 @@ def main():
                     review.write(frame,now,status)
                 if expert is not None:target=expert[min(step,len(expert)-1)]
                 else:
-                    if step%args.k==0:
+                    if pending_chunk is not None and step>=pending_apply_step:
+                        raw,blended,n,disagree=continuity.replace(pending_chunk,latency_steps=args.sim_latency_steps)
+                        chunks.append((step,raw,blended))
+                        if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree)
+                        pending_chunk=None;pending_apply_step=None
+                    if args.replan_mode=='adaptive':
+                        dec=scheduler.should_replan(step,continuity.remaining,obs['joint_measured']['vector'],last_clipped)
+                        trigger=dec.replan_now and pending_chunk is None
+                    else:
+                        trigger=(step%args.k==0) and pending_chunk is None
+                    if trigger:
                         conn.send({'op':'predict','observation':{'state':obs['joint_measured']['vector'].astype(np.float32),
                             'images':[obs['observation'][c]['rgb'] for c in ['head_camera','left_camera','right_camera']],
                             'instruction':args.instruction}})
                         reply=conn.recv();calls.append(reply['inference_seconds'])
                         if 'normalized_state_abs_max' in reply:normalization_checks.append({'step':step,'normalized_state_abs_max':reply['normalized_state_abs_max']})
-                        raw,blended,n=continuity.replace(reply['actions']);chunks.append((step,raw,blended))
+                        if args.sim_latency_steps>0 and step>0 and continuity.remaining is not None and len(continuity.remaining)>=args.sim_latency_steps:
+                            pending_chunk=reply['actions'];pending_apply_step=step+args.sim_latency_steps
+                        elif use_adaptive:
+                            raw,blended,n,disagree=continuity.replace(reply['actions'],latency_steps=0)
+                            chunks.append((step,raw,blended))
+                            if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree)
+                        else:
+                            raw,blended,n=continuity.replace(reply['actions']);chunks.append((step,raw,blended))
                     target=continuity.pop()
-                raw,clipped=servo.set_target(target)
+                    if scheduler is not None:scheduler.on_step_executed()
+                raw,clipped=servo.set_target(target);last_clipped=clipped
                 control.append(np.r_[step,robot_vector(r),robot_vector(r,True),raw,clipped,task.box.get_pose().p,
                     r.get_left_tcp_pose(),r.get_right_tcp_pose()])
                 for tick in range(substeps):
@@ -213,7 +239,10 @@ def main():
                 review.write(last,duration,verdict+' / FROZEN final frame',round(review.outro_s*review.fps))
                 review.close();video_metadata=review.metadata();review=None
             arrays={'physics_trace':np.asarray(ticks),'control_trace':np.asarray(control),'grasp_evidence':np.asarray(grasp_evidence)}
-            if chunks: arrays.update(chunk_steps=np.array([c[0] for c in chunks]),raw_chunks=np.stack([c[1] for c in chunks]),blended_chunks=np.stack([c[2] for c in chunks]))
+            if chunks:
+                max_len=max(len(c[1]) for c in chunks)
+                pad=lambda a: np.pad(a,((0,max_len-len(a)),(0,0)),mode='edge') if len(a)<max_len else a
+                arrays.update(chunk_steps=np.array([c[0] for c in chunks]),raw_chunks=np.stack([pad(c[1]) for c in chunks]),blended_chunks=np.stack([pad(c[2]) for c in chunks]))
             np.savez_compressed(args.output/f'seed_{seed}_trace.npz',**arrays)
             (args.output/f'seed_{seed}_contacts.json').write_text(json.dumps(list(contacts.values()),indent=2)+'\n')
             physical=np.asarray(ticks);offset=1+2*layout.size
@@ -222,7 +251,7 @@ def main():
                 'instruction':args.instruction,'success_scope':'full_handover','grasp_success_scope':'left_grasp_lift_hold',
                 'task_scope':args.task_scope,'complete_handover_tested':args.task_scope=='full_handover',
                 'initial_condition':initial_condition,
-                'k':args.k,'robot_id':args.robot_id,'rig_urdf_sha256':urdf_sha,'controller':'bounded_position_velocity_v2','sampling':mode,
+                'k':args.k,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'sim_latency_steps':args.sim_latency_steps,'robot_id':args.robot_id,'rig_urdf_sha256':urdf_sha,'controller':'bounded_position_velocity_v2','sampling':mode,
                 'controller_limits':{key:rig[key] for key in ['joint_velocity_limit_rad_s','joint_acceleration_limit_rad_s2','gripper_rate_per_s','tracking_frequency_rad_s']},
                 'planning_calls':len(calls),'inference_seconds':calls,'tracking_joint_mae_rad':float(tracking.mean()),
                 'normalization_checks':normalization_checks,
