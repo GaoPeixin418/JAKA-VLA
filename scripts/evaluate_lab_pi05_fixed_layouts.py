@@ -2,7 +2,7 @@
 import argparse,json,os,subprocess,time
 from datetime import datetime
 from pathlib import Path
-ROOT=Path('/data/jaka-vla')
+ROOT=Path('/data/jaka-vla');CODE_ROOT=Path(__file__).resolve().parent.parent
 
 
 def main():
@@ -12,6 +12,10 @@ def main():
     p.add_argument('--targets',type=int,choices=[0,1,2],nargs='+',default=[0,1,2])
     p.add_argument('--save-observations',action='store_true')
     p.add_argument('--k',type=int,choices=range(1,51),default=25)
+    p.add_argument('--replan-mode',choices=['fixed','adaptive'],default='fixed')
+    p.add_argument('--k-critical',type=int,default=8)
+    p.add_argument('--k-min',type=int,default=4)
+    p.add_argument('--sim-latency-steps',type=int,default=0)
     args=p.parse_args()
     if len(set(args.layouts))!=len(args.layouts) or len(set(args.targets))!=len(args.targets):raise ValueError('Duplicate evaluation case')
     if any(layout<5000 or layout>=6000 for layout in args.layouts):raise ValueError('Development layouts must be reserved in [5000,6000); keep final blind layouts separate')
@@ -22,7 +26,7 @@ def main():
     if socket.exists():raise FileExistsError(socket)
     deadline=datetime.fromisoformat(args.deadline).timestamp()
     rig=json.loads((ROOT/'configs/robots/dual_zu7_lab.json').read_text())
-    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps},
+    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'k_min':args.k_min,'sim_latency_steps':args.sim_latency_steps},
             'scope':'fixed unseen-layout development cohort; no final holdout; synchronous inference with simulation paused',
             'rollouts':[],'completed':False}
     import sys
@@ -50,9 +54,9 @@ def main():
                     path=run/'scenes'/f'{key}.json';path.write_text(json.dumps(spec,indent=2)+'\n')
                     seed=60000+layout*3+target;output=run/key
                     with (run/'logs'/f'{key}.log').open('w') as log:
-                        subprocess.run([str(ROOT/'envs/robotwin/bin/python'),'-u','scripts/eval_v2.py','--robot-id',rig['robot_id'],
+                        subprocess.run([str(ROOT/'envs/robotwin/bin/python'),'-u',str(CODE_ROOT/'scripts/eval_v2.py'),'--robot-id',rig['robot_id'],
                             '--rig-config','configs/robots/dual_zu7_lab.json','--scene-spec',str(path),'--seed-start',str(seed),'--episodes','1',
-                            '--socket',str(socket),'--output',str(output),'--k',str(args.k),'--max-steps',str(args.max_steps),'--review-video',
+                            '--socket',str(socket),'--output',str(output),'--k',str(args.k),'--replan-mode',args.replan_mode,'--k-critical',str(args.k_critical),'--k-min',str(args.k_min),'--sim-latency-steps',str(args.sim_latency_steps),'--max-steps',str(args.max_steps),'--review-video',
                             '--instruction',spec['instruction'],'--task-scope','left_grasp_lift_hold','--policy-label','pi0.5'],
                             cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,timeout=700,check=True)
                     result=json.loads((output/'results.json').read_text())[0]
