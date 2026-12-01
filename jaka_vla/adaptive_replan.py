@@ -27,6 +27,7 @@ class AdaptiveReplanConfig:
     k_commit: int = 25
     k_min: int = 6
     pregrasp_lead_steps: int = 8
+    latency_steps: int = 0
     gripper_close_thresh: float = 0.85
     gripper_open_thresh: float = 0.88
     max_pregrasp_refinements: int = 2
@@ -87,20 +88,22 @@ class AdaptiveReplanScheduler:
             self.grasp_committed = False
             self.pregrasp_refinements_used = 0
 
-        # Phase 2: Anticipate upcoming gripper closure inside the K_cruise window
-        scan_len = min(len(chunk), self.cfg.k_cruise + self.cfg.pregrasp_lead_steps)
+        # Phase 2 (v3): Latency-anticipatory pre-grasp alignment trigger.
+        # Request replanning (pregrasp_lead_steps + latency_steps) BEFORE t_close so that
+        # after inference latency elapses, the fresh aligned chunk arrives right at (t_close - pregrasp_lead_steps).
+        total_lead = self.cfg.pregrasp_lead_steps + self.cfg.latency_steps
+        scan_len = min(len(chunk), self.cfg.k_cruise + total_lead)
         g_min_per_step = np.min(chunk[:scan_len, g_idx], axis=1)
         close_indices = np.where(g_min_per_step < self.cfg.gripper_close_thresh)[0]
 
         if len(close_indices) > 0 and self.pregrasp_refinements_used < self.cfg.max_pregrasp_refinements:
             t_close = int(close_indices[0])
-            # Schedule ONE targeted pre-grasp alignment replan `pregrasp_lead_steps` before closure
-            if t_close > self.cfg.pregrasp_lead_steps and t_close <= self.cfg.k_cruise + self.cfg.pregrasp_lead_steps:
-                k_target = max(self.cfg.k_min, min(self.cfg.k_cruise, t_close - self.cfg.pregrasp_lead_steps))
+            if t_close > total_lead and t_close <= self.cfg.k_cruise + total_lead:
+                k_target = max(self.cfg.k_min, min(self.cfg.k_cruise, t_close - total_lead))
                 if k_target < self.cfg.k_cruise:
                     self.current_k = k_target
                     self.pregrasp_refinements_used += 1
-                    reasons.append(f'pregrasp_align_tclose_{t_close}')
+                    reasons.append(f'pregrasp_align_tclose_{t_close}_lat_{self.cfg.latency_steps}')
                     return self.current_k, reasons
 
         # Phase 1: Severe near-term disagreement anomaly only

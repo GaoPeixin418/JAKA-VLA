@@ -19,6 +19,7 @@ def main():
     p.add_argument('--latency-compensation',choices=['aligned','naive'],default='aligned')
     p.add_argument('--split',choices=['development','blind_holdout'],default='development')
     p.add_argument('--no-review-video',action='store_true')
+    p.add_argument('--instruction-mode',choices=['normal','paraphrase','empty'],default='normal')
     args=p.parse_args()
     if len(set(args.layouts))!=len(args.layouts) or len(set(args.targets))!=len(args.targets):raise ValueError('Duplicate evaluation case')
     if args.split=='development' and any(layout<5000 or layout>=6000 for layout in args.layouts):raise ValueError('Development layouts must be in [5000,6000)')
@@ -30,7 +31,7 @@ def main():
     if socket.exists():raise FileExistsError(socket)
     deadline=datetime.fromisoformat(args.deadline).timestamp()
     rig=json.loads((ROOT/'configs/robots/dual_zu7_lab.json').read_text())
-    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'k_min':args.k_min,'sim_latency_steps':args.sim_latency_steps,'latency_compensation':args.latency_compensation,'split':args.split},
+    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'k_min':args.k_min,'sim_latency_steps':args.sim_latency_steps,'latency_compensation':args.latency_compensation,'split':args.split,'instruction_mode':args.instruction_mode},
             'scope':'fixed unseen-layout development cohort; no final holdout; synchronous inference with simulation paused',
             'rollouts':[],'completed':False}
     import sys
@@ -61,7 +62,7 @@ def main():
                         subprocess.run([str(ROOT/'envs/robotwin/bin/python'),'-u',str(CODE_ROOT/'scripts/eval_v2.py'),'--robot-id',rig['robot_id'],
                             '--rig-config','configs/robots/dual_zu7_lab.json','--scene-spec',str(path),'--seed-start',str(seed),'--episodes','1',
                             '--socket',str(socket),'--output',str(output),'--k',str(args.k),'--replan-mode',args.replan_mode,'--k-critical',str(args.k_critical),'--k-min',str(args.k_min),'--sim-latency-steps',str(args.sim_latency_steps),'--latency-compensation',args.latency_compensation,'--max-steps',str(args.max_steps),*([] if args.no_review_video else ['--review-video']),
-                            '--instruction',spec['instruction'],'--task-scope','left_grasp_lift_hold','--policy-label','pi0.5'],
+                            '--instruction',('' if args.instruction_mode=='empty' else (f'Pick up the {spec["objects"][target]["color"]} cube with the left arm.' if args.instruction_mode=='paraphrase' else spec['instruction'])),*([] if args.instruction_mode=='normal' else ['--allow-instruction-override']),'--task-scope','left_grasp_lift_hold','--policy-label','pi0.5'],
                             cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,timeout=700,check=True)
                     result=json.loads((output/'results.json').read_text())[0]
                     contacts=json.loads((output/f'seed_{seed}_contacts.json').read_text())

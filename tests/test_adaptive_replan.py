@@ -30,7 +30,7 @@ class AdaptiveReplanTests(unittest.TestCase):
         closing[22:, 6] = 0.1
         k, reasons = sched.on_new_chunk(closing, disagreement_rad=0.02, q_measured=q_open)
         self.assertEqual(k, 14)
-        self.assertIn('pregrasp_align_tclose_22', reasons)
+        self.assertIn('pregrasp_align_tclose_22_lat_0', reasons)
 
         # 3. Once gripper starts closing (q_measured < 0.88), locks to K_commit=25
         q_closing = q_open.copy(); q_closing[6] = 0.6
@@ -81,6 +81,18 @@ class AdaptiveReplanTests(unittest.TestCase):
         self.assertAlmostEqual(blended[0, 0], 5.025)
         self.assertAlmostEqual(blended[0, 6], 0.0)
         self.assertAlmostEqual(disagree, 0.05)
+
+
+    def test_v3_latency_anticipatory_trigger(self):
+        cfg = AdaptiveReplanConfig(k_cruise=25, k_critical=10, k_min=6, pregrasp_lead_steps=8, latency_steps=6)
+        sched = AdaptiveReplanScheduler(self.layout, cfg)
+        q_open = np.zeros(14); q_open[[6, 13]] = 1.0
+        closing = np.zeros((50, 14), dtype=np.float64); closing[:, [6, 13]] = 1.0
+        closing[24:, 6] = 0.1
+        # total_lead = 8 + 6 = 14 -> request at 24 - 14 = 10 so arrival is at 10 + 6 = 16 (8 steps before close!)
+        k, reasons = sched.on_new_chunk(closing, disagreement_rad=0.01, q_measured=q_open)
+        self.assertEqual(k, 10)
+        self.assertIn('pregrasp_align_tclose_24_lat_6', reasons)
 
 
 if __name__ == '__main__':

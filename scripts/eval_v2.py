@@ -58,6 +58,7 @@ def main():
     p.add_argument('--k-min',type=int,default=4)
     p.add_argument('--sim-latency-steps',type=int,default=0)
     p.add_argument('--latency-compensation',choices=['aligned','naive'],default='aligned')
+    p.add_argument('--allow-instruction-override',action='store_true',help='Allow custom/empty/paraphrased instruction for language ablation')
     args=p.parse_args()
     args.output=ROOT/args.output
     if args.expert_hdf5:args.expert_hdf5=ROOT/args.expert_hdf5
@@ -74,7 +75,7 @@ def main():
     task=class_decorator('handover_block')
     spec=json.loads((ROOT/args.scene_spec).read_text()) if args.scene_spec else None
     if spec:
-        if args.instruction != spec['instruction']:
+        if args.instruction != spec['instruction'] and not args.allow_instruction_override:
             raise ValueError('Instruction does not identify the scene target')
         install_scene(task,spec)
     conn=None if args.expert_hdf5 else Client(str(args.socket),family='AF_UNIX')
@@ -111,7 +112,7 @@ def main():
                 amax=rig['joint_acceleration_limit_rad_s2'],gripper_rate=rig['gripper_rate_per_s'],omega=rig['tracking_frequency_rad_s'])
             use_adaptive=(args.replan_mode=='adaptive' or args.sim_latency_steps>0)
             continuity=LatencyAwareChunkContinuity(layout,args.blend_steps,latency_steps=args.sim_latency_steps) if use_adaptive else ChunkContinuity(layout,args.blend_steps)
-            scheduler=AdaptiveReplanScheduler(layout,AdaptiveReplanConfig(k_cruise=args.k,k_critical=args.k_critical,k_min=args.k_min)) if args.replan_mode=='adaptive' else None
+            scheduler=AdaptiveReplanScheduler(layout,AdaptiveReplanConfig(k_cruise=args.k,k_critical=args.k_critical,k_min=args.k_min,latency_steps=args.sim_latency_steps if args.latency_compensation=='aligned' else 0)) if args.replan_mode=='adaptive' else None
             pending_chunk=None;pending_apply_step=None;last_clipped=None
             empty_monitor=EmptyGraspMonitor(layout.gripper_indices,dt=1/rig['control_hz'])
             if conn:
