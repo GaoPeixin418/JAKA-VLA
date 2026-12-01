@@ -70,3 +70,22 @@
   - 最终放置水平误差：**0.32 cm（3.2 mm）**，右夹爪完全张开（`1.0`），总仿真时长 **41.78s**；
   - **双臂间碰撞 0 次、非预定环境/掌部/干扰物碰撞 0 次**；
   - 高清四视角演示录像：`reviews/2026-12-01/media/bimanual_relay_expert_l0_t0.mp4`。
+
+---
+
+## 9. Bimanual Tabletop-Relay Dataset Built & Audited (`lab_zu7_bimanual_relay_20261201`)
+
+Using `scripts/collect_lab_bimanual_relay.py` (3-worker parallel collection with in-process cuRobo `planner_cache` reuse + independent `scripts/eval_v2.py --task-scope bimanual_relay_handover` bounded-servo replay gate + `lab_bimanual_forbidden_contact` audit) and `scripts/build_bimanual_openpi_dataset.py` (direct lossless HDF5 JPEG -> RGB PNG conversion into OpenPI v2.1):
+
+| Metric | Value |
+| :--- | :--- |
+| Dataset Name | `lab_zu7_bimanual_relay_20261201` (OpenPI v2.1, `2.2 GB`) |
+| Accepted / Attempted | **29 / 30 (96.7%)** across 10 unique training layouts (`4100–4103`, `4106–4108`, `4111–4113`) |
+| Total 25 Hz Frames | **28,737 frames** (`990.9 frames/ep`, `~39.6 s/ep`, exact `dt = 0.04000 s`) |
+| Color Balance | Red `9`, Blue `10`, Yellow `10` |
+| Slot Balance | Slot 0 `10`, Slot 1 `9`, Slot 2 `10` |
+| Expert Pad Placement Error | Mean **`0.42 cm`** (max `1.08 cm`) |
+| Bounded-Servo Replay Error (`eval_v2.py`) | Mean **`0.38 cm`** (max `1.17 cm`) |
+| Inter-Arm / Forbidden Contacts | **0 / 0** across all 29 accepted episodes |
+| Frozen `norm_stats.json` & `audit_pi05_data.py` | **PASSED (29/29)**, `distinct_task_prompt_tokens = 3`, `state_changes_tokens = true` |
+| Next Boot Action | Run `scripts/launch_bimanual_pi05_train.sh 1800` (warm-start from `siglip_1350`, `eff_batch=16`, `--unfreeze-vision`, ~1 epoch = 28,800 frames, ~60 min on RTX 4080 SUPER) followed by `scripts/evaluate_lab_bimanual_pi05.py` on unseen layouts (`5030–5035`, `6000–6009`) |

@@ -1,0 +1,23 @@
+{
+  "dataset": "lab_zu7_bimanual_relay_20261201",
+  "episodes": 29,
+  "total_frames": 28737,
+  "mean_frames_per_episode": 990.9,
+  "color_counts": {
+    "red": 9,
+    "blue": 10,
+    "yellow": 10
+  },
+  "target_counts": {
+    "0": 10,
+    "1": 9,
+    "2": 10
+  },
+  "probe_pad_xy_err_cm_mean": 0.42,
+  "probe_pad_xy_err_cm_max": 1.08,
+  "replay_pad_xy_err_cm_mean": 0.38,
+  "replay_pad_xy_err_cm_max": 1.17,
+  "audit_passed": true,
+  "distinct_task_prompt_tokens": 3,
+  "state_changes_tokens": true
+}
