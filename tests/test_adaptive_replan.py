@@ -97,3 +97,38 @@ class AdaptiveReplanTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+    def test_bimanual_two_grasp_cycle_rearms_for_right_arm(self):
+        """After left arm grasps and releases at relay, scheduler must re-arm for right arm pickup."""
+        layout = ActionLayout((6, 6), (1, 1))
+        cfg = AdaptiveReplanConfig(k_cruise=25, k_commit=25, k_min=6, pregrasp_lead_steps=8, latency_steps=6)
+        sched = AdaptiveReplanScheduler(layout, cfg)
+
+        # 1. Left arm anticipates closing at t_close=28 (total_lead=14 -> k=14)
+        chunk1 = np.zeros((50, 14), dtype=np.float64)
+        chunk1[:, 6] = 1.0
+        chunk1[:, 13] = 1.0
+        chunk1[28:, 6] = 0.2
+        q_open = np.zeros(14); q_open[6] = 1.0; q_open[13] = 1.0
+        k1, r1 = sched.on_new_chunk(chunk1, 0.0, q_open)
+        self.assertEqual(k1, 14)
+        self.assertTrue(any('pregrasp_align' in x for x in r1))
+
+        # 2. Left arm actively grasping -> grasp commit lock
+        q_left_closed = q_open.copy(); q_left_closed[6] = 0.35
+        chunk2 = chunk1.copy(); chunk2[:, 6] = 0.2
+        k2, r2 = sched.on_new_chunk(chunk2, 0.0, q_left_closed)
+        self.assertEqual(k2, 25)
+        self.assertIn('grasp_commit_lock', r2)
+        self.assertTrue(sched.grasp_committed)
+
+        # 3. Left arm released at relay (both grippers open), right arm anticipates closing at t_close=26
+        chunk3 = np.zeros((50, 14), dtype=np.float64)
+        chunk3[:, 6] = 1.0
+        chunk3[:, 13] = 1.0
+        chunk3[26:, 13] = 0.2
+        k3, r3 = sched.on_new_chunk(chunk3, 0.0, q_open)
+        self.assertFalse(sched.grasp_committed)
+        self.assertEqual(k3, 12)
+        self.assertTrue(any('pregrasp_align' in x for x in r3))
