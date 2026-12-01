@@ -12,3 +12,17 @@ def lab_forbidden_contact(pair):
         return False
     return not (other == 'scene:box' and arm[0] in (
         'left:finger_left', 'left:finger_right', 'left:finger_third'))
+
+
+def lab_bimanual_forbidden_contact(pair):
+    """For bimanual relay handover, left and right fingers may touch scene:box; all other robot contacts are forbidden."""
+    allowed = {
+        'left:finger_left', 'left:finger_right', 'left:finger_third',
+        'right:finger_left', 'right:finger_right', 'right:finger_third',
+    }
+    a, b = pair
+    if 'scene:box' in (a, b):
+        other = b if a == 'scene:box' else a
+        if other in allowed:
+            return False
+    return any(s.startswith(('left:', 'right:')) for s in (a, b))
