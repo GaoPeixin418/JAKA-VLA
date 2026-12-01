@@ -47,7 +47,7 @@ def main():
     p.add_argument('--blend-steps',type=int,default=4)
     p.add_argument('--review-video',action='store_true',help='Add an HD overview, overhead and close-up recording.')
     p.add_argument('--instruction', default='Use the left arm to grab the red block, hand it to the right arm, and place it on the blue pad.')
-    p.add_argument('--task-scope', choices=['full_handover','left_grasp_lift_hold'], default='full_handover')
+    p.add_argument('--task-scope', choices=['full_handover','left_grasp_lift_hold','bimanual_relay_handover'], default='full_handover')
     p.add_argument('--initial-offset',type=float,default=0.)
     p.add_argument('--initial-condition-file',type=Path)
     p.add_argument('--policy-label',default='SmolVLA')
@@ -221,7 +221,13 @@ def main():
                 # Require measured release and 0.4 s of stable placement, not only a command to open.
                 measured_now=robot_vector(r)
                 object_velocity=object_body.linear_velocity
-                stable=task.check_success() and measured_now[layout.gripper_indices[-1]]>.85 and np.linalg.norm(object_velocity)<.02
+                if args.task_scope=='bimanual_relay_handover':
+                    box_p=task.box.get_pose().p;pad_p=task.target_box.get_pose().p
+                    half_z=spec['objects'][spec['target_index']]['half_size'][2] if spec else 0.05
+                    pose_ok=float(np.linalg.norm(box_p[:2]-pad_p[:2]))<0.045 and abs(float(box_p[2])-(float(pad_p[2])+0.005+half_z))<0.025
+                else:
+                    pose_ok=task.check_success()
+                stable=pose_ok and measured_now[layout.gripper_indices[-1]]>.85 and np.linalg.norm(object_velocity)<.02
                 stable_goal_steps=stable_goal_steps+1 if stable else 0
                 if stable_goal_steps>=round(.4*rig['control_hz']):success=True;break
                 empty_arms=empty_monitor.update(clipped,robot_vector(r))
@@ -251,8 +257,8 @@ def main():
             physical=np.asarray(ticks);offset=1+2*layout.size
             tracking=np.abs(physical[:,1:1+layout.size]-physical[:,offset:offset+layout.size])[:,layout.joint_indices]
             report={'seed':seed,'success':bool(success),'steps':step+1,'sim_seconds':duration,'wall_seconds':time.perf_counter()-start,
-                'instruction':args.instruction,'success_scope':'full_handover','grasp_success_scope':'left_grasp_lift_hold',
-                'task_scope':args.task_scope,'complete_handover_tested':args.task_scope=='full_handover',
+                'instruction':args.instruction,'success_scope':'bimanual_relay_handover' if args.task_scope=='bimanual_relay_handover' else 'full_handover','grasp_success_scope':'left_grasp_lift_hold',
+                'task_scope':args.task_scope,'complete_handover_tested':args.task_scope in ('full_handover','bimanual_relay_handover'),
                 'initial_condition':initial_condition,
                 'k':args.k,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'sim_latency_steps':args.sim_latency_steps,'latency_compensation':args.latency_compensation,'robot_id':args.robot_id,'rig_urdf_sha256':urdf_sha,'controller':'bounded_position_velocity_v2','sampling':mode,
                 'controller_limits':{key:rig[key] for key in ['joint_velocity_limit_rad_s','joint_acceleration_limit_rad_s2','gripper_rate_per_s','tracking_frequency_rad_s']},
@@ -267,6 +273,11 @@ def main():
                 'oracle_max_object_lift_m':max_height-initial_height,'oracle_note':'Object height is evaluation-only, never policy input or controller gate.',
                 'mode':'expert_replay' if expert is not None else 'synchronous_zero_simulated_inference_latency',
                 'review_video':video_metadata}
+            if args.task_scope=='bimanual_relay_handover':
+                fbp=task.box.get_pose().p;fpp=task.target_box.get_pose().p
+                report['final_box_xyz']=fbp.tolist()
+                report['final_pad_xy_err_cm']=round(float(np.linalg.norm(fbp[:2]-fpp[:2]))*100.0,2)
+                report['success_definition']='Target box within 4.5cm XY and 2.5cm Z of green pad, measured right aperture >85%, object speed <0.02 m/s, all for 0.4 s'
             if spec:
                 report['scene_spec']=spec
                 report['grasp_definition']='Lift >5cm, simulated aperture 8-90%, at least 2 of 3 fingers contact target with impulse >1e-5Ns, no right-arm target contact, continuous 0.6s; evaluation only'
