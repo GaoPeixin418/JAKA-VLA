@@ -95,9 +95,6 @@ class AdaptiveReplanTests(unittest.TestCase):
         self.assertIn('pregrasp_align_tclose_24_lat_6', reasons)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
     def test_bimanual_two_grasp_cycle_rearms_for_right_arm(self):
         """After left arm grasps and releases at relay, scheduler must re-arm for right arm pickup."""
@@ -132,3 +129,6 @@ if __name__ == '__main__':
         self.assertFalse(sched.grasp_committed)
         self.assertEqual(k3, 12)
         self.assertTrue(any('pregrasp_align' in x for x in r3))
+
+if __name__ == '__main__':
+    unittest.main()
