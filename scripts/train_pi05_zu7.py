@@ -100,6 +100,7 @@ def main():
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--sample-offset', type=int, default=None, help='Position in a reproducible shuffled frame stream')
     p.add_argument('--no-save', action='store_true', help='Benchmark/dry-run mode: skip writing 5.4GB checkpoint')
+    p.add_argument('--unfreeze-vision', action='store_true', help='Unfreeze PaliGemma SigLIP vision encoder (matches upstream OpenPI LoRA)')
     args = p.parse_args()
     if args.steps < 1 or args.grad_accum < 1 or not all(c.isalnum() or c in '_-' for c in args.name):
         raise ValueError('Invalid run')
@@ -115,6 +116,7 @@ def main():
             decay_lr=args.decay_lr,
             warmup_steps=args.warmup_steps,
             num_workers=args.num_workers,
+            unfreeze_vision=args.unfreeze_vision,
         ),
         seed=args.seed,
     )
@@ -280,8 +282,10 @@ def main():
         ]
         report['trainable_parameters'] = sum(int(v.value.size) for v in trainable.values())
         report['total_parameters'] = sum(int(v.value.size) for v in all_params.values())
-        if any('PaliGemma/img' in k for k in trainable):
+        if not args.unfreeze_vision and any('PaliGemma/img' in k for k in trainable):
             raise AssertionError('Vision backbone unexpectedly trainable')
+        if args.unfreeze_vision and not any('PaliGemma/img' in k for k in trainable):
+            raise AssertionError('Vision backbone expected trainable when --unfreeze-vision is set')
         if not any('lora' in k and '_1' in k for k in trainable):
             raise AssertionError('No action-expert LoRA')
         if not any('lora' in k and '_1' not in k for k in trainable):
@@ -402,6 +406,7 @@ def main():
                 'peak_lr': args.peak_lr,
                 'decay_lr': args.decay_lr,
                 'warmup_steps': args.warmup_steps,
+                'vision_backbone_frozen': not args.unfreeze_vision,
             }
             identity['provenance'] = report['provenance']
             if source_identity is not None:

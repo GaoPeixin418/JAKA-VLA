@@ -24,6 +24,7 @@ def build_config(
     decay_lr=2e-6,
     warmup_steps=10,
     num_workers=0,
+    unfreeze_vision=False,
 ):
     identity_path = ROOT / 'data/openpi' / dataset / 'meta/project_identity.json'
     robot_id = json.loads(identity_path.read_text())['robot_id'] if identity_path.exists() else 'dual_jaka_zu7'
@@ -36,10 +37,13 @@ def build_config(
     )
     # Freeze SigLIP as well as original language/action-expert weights.
     # The upstream default LoRA filter only freezes the LLM; that would train SigLIP too.
-    trainable = nnx.Any(
+    patterns = [
         PathRegex('.*lora.*'),
         PathRegex('(action_in_proj|action_out_proj|time_mlp_in|time_mlp_out)/.*'),
-    )
+    ]
+    if unfreeze_vision:
+        patterns.append(PathRegex('PaliGemma/img/.*'))
+    trainable = nnx.Any(*patterns)
     return config.TrainConfig(
         name='pi05_zu7_lora_h' + str(horizon),
         exp_name=experiment,
@@ -73,6 +77,6 @@ def build_config(
             'state_semantics': 'measured_qpos_and_gripper_aperture',
             'horizon': horizon,
             'discrete_state_input': True,
-            'vision_backbone_frozen': True,
+            'vision_backbone_frozen': not unfreeze_vision,
         },
     )

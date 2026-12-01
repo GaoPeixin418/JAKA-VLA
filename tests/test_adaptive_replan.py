@@ -13,67 +13,74 @@ class AdaptiveReplanTests(unittest.TestCase):
     def setUp(self):
         self.layout = ActionLayout((6, 6), (1, 1))
 
-    def test_cruise_vs_gripper_critical_horizon(self):
-        cfg = AdaptiveReplanConfig(k_cruise=25, k_critical=6, gripper_lookahead=15)
+    def test_phase_locked_transit_pregrasp_and_commit(self):
+        cfg = AdaptiveReplanConfig(k_cruise=25, k_critical=10, k_commit=25, k_min=6, pregrasp_lead_steps=8)
         sched = AdaptiveReplanScheduler(self.layout, cfg)
+        q_open = np.zeros(14); q_open[[6, 13]] = 1.0
 
-        # Open-gripper cruise chunk -> K_cruise
+        # 1. Free-space transit stays at K_cruise=25 even with moderate tail noise
         cruise = np.zeros((50, 14), dtype=np.float64)
         cruise[:, [6, 13]] = 1.0
-        k, reasons = sched.on_new_chunk(cruise, disagreement_rad=0.01)
+        k, reasons = sched.on_new_chunk(cruise, disagreement_rad=0.08, q_measured=q_open)
         self.assertEqual(k, 25)
         self.assertEqual(reasons, [])
 
-        # Upcoming gripper closure inside lookahead -> K_critical
+        # 2. Upcoming gripper closure at t_close=22 triggers targeted pre-grasp replan at 22-8=14
         closing = cruise.copy()
-        closing[10:, 6] = 0.1
-        k, reasons = sched.on_new_chunk(closing, disagreement_rad=0.01)
-        self.assertEqual(k, 6)
-        self.assertIn('gripper_transition_anticipated', reasons)
+        closing[22:, 6] = 0.1
+        k, reasons = sched.on_new_chunk(closing, disagreement_rad=0.02, q_measured=q_open)
+        self.assertEqual(k, 14)
+        self.assertIn('pregrasp_align_tclose_22', reasons)
 
-    def test_disagreement_and_tracking_residual_trigger(self):
-        cfg = AdaptiveReplanConfig(k_cruise=25, k_critical=8, k_min=4,
-                                   disagreement_thresh_rad=0.05, tracking_residual_thresh_rad=0.03)
+        # 3. Once gripper starts closing (q_measured < 0.88), locks to K_commit=25
+        q_closing = q_open.copy(); q_closing[6] = 0.6
+        k, reasons = sched.on_new_chunk(closing, disagreement_rad=0.20, q_measured=q_closing)
+        self.assertEqual(k, 25)
+        self.assertIn('grasp_commit_lock', reasons)
+
+    def test_severe_disagreement_and_tracking_residual_trigger(self):
+        cfg = AdaptiveReplanConfig(k_cruise=25, k_critical=10, k_min=6,
+                                   disagreement_thresh_rad=0.15, tracking_residual_thresh_rad=0.08)
         sched = AdaptiveReplanScheduler(self.layout, cfg)
         chunk = np.zeros((50, 14))
         chunk[:, [6, 13]] = 1.0
-
-        k, reasons = sched.on_new_chunk(chunk, disagreement_rad=0.08)
-        self.assertEqual(k, 8)
-        self.assertIn('chunk_disagreement', reasons)
-
         q_meas = np.zeros(14); q_meas[[6, 13]] = 1.0
-        q_cmd = q_meas.copy(); q_cmd[0] = 0.05
-        for _ in range(3):
+
+        # Severe near-term disagreement triggers k_critical=10
+        k, reasons = sched.on_new_chunk(chunk, disagreement_rad=0.20, q_measured=q_meas)
+        self.assertEqual(k, 10)
+        self.assertIn('near_term_disagreement_anomaly', reasons)
+
+        # Tracking residual spike triggers only after k_min=6
+        q_cmd = q_meas.copy(); q_cmd[0] = 0.10
+        for _ in range(5):
             sched.on_step_executed()
-        # Before k_min=4, residual does not trigger early replan
-        dec = sched.should_replan(3, chunk[3:], q_meas, q_cmd)
+        dec = sched.should_replan(5, chunk[5:], q_meas, q_cmd)
         self.assertFalse(dec.replan_now)
         sched.on_step_executed()
-        dec = sched.should_replan(4, chunk[4:], q_meas, q_cmd)
+        dec = sched.should_replan(6, chunk[6:], q_meas, q_cmd)
         self.assertTrue(dec.replan_now)
         self.assertIn('tracking_residual_spike', dec.reasons)
 
-    def test_latency_aware_chunk_alignment_and_blending(self):
-        cont = LatencyAwareChunkContinuity(self.layout, blend_steps=4, latency_steps=3)
+    def test_latency_aware_prefix_disagreement_and_alignment(self):
+        cont = LatencyAwareChunkContinuity(self.layout, blend_steps=4, latency_steps=3, disagreement_prefix_steps=6)
         old = np.tile(np.arange(50, dtype=np.float64)[:, None], (1, 14))
         old[:, [6, 13]] = 1.0
         cont.replace(old, latency_steps=0)
         for _ in range(5):
             cont.pop()
-        # Now remaining starts at timestamp 5
         self.assertAlmostEqual(cont.remaining[0, 0], 5.0)
 
-        # New prediction made at t=2 with latency=3 arrives at t=5; aligned[0] should match t=5!
         new = np.tile((np.arange(50, dtype=np.float64) + 2.0)[:, None], (1, 14))
-        new[:, 0] += 0.2  # slight disagreement on joint 0
-        new[:, 6] = 0.0   # gripper should NOT be blended
+        new[:, 0] += 0.05   # small near-term disagreement
+        new[20:, 0] += 0.90 # large far-tail divergence (should NOT inflate prefix disagreement!)
+        new[:, 6] = 0.0
         raw, blended, n, disagree = cont.replace(new, latency_steps=3)
         self.assertEqual(n, 4)
-        self.assertAlmostEqual(raw[0, 0], 5.2)
-        self.assertAlmostEqual(blended[0, 0], 5.1)  # 0.5*5.2 + 0.5*5.0
-        self.assertAlmostEqual(blended[0, 6], 0.0)  # gripper unblended
-        self.assertAlmostEqual(disagree, 0.2)
+        self.assertAlmostEqual(raw[0, 0], 5.05)
+        self.assertAlmostEqual(blended[0, 0], 5.025)
+        self.assertAlmostEqual(blended[0, 6], 0.0)
+        self.assertAlmostEqual(disagree, 0.05)
 
 
 if __name__ == '__main__':

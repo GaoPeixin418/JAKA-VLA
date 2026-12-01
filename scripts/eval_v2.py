@@ -151,7 +151,7 @@ def main():
                     if pending_chunk is not None and step>=pending_apply_step:
                         raw,blended,n,disagree=continuity.replace(pending_chunk,latency_steps=args.sim_latency_steps)
                         chunks.append((step,raw,blended))
-                        if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree)
+                        if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree,q_measured=obs['joint_measured']['vector'])
                         pending_chunk=None;pending_apply_step=None
                     if args.replan_mode=='adaptive':
                         dec=scheduler.should_replan(step,continuity.remaining,obs['joint_measured']['vector'],last_clipped)
@@ -169,7 +169,7 @@ def main():
                         elif use_adaptive:
                             raw,blended,n,disagree=continuity.replace(reply['actions'],latency_steps=0)
                             chunks.append((step,raw,blended))
-                            if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree)
+                            if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree,q_measured=obs['joint_measured']['vector'])
                         else:
                             raw,blended,n=continuity.replace(reply['actions']);chunks.append((step,raw,blended))
                     target=continuity.pop()

@@ -1,10 +1,18 @@
-"""Deployable event-aware adaptive replanning and latency-aware chunk execution.
+"""Deployable Phase-Locked Event-Aware Adaptive Replanning (v2) & Latency-Aware Chunking.
 
 Uses ONLY deployable observations and policy outputs (no simulator ground truth):
-1. Upcoming gripper transition anticipation in the active action chunk.
-2. Inter-chunk prediction disagreement at overlapping future timestamps.
-3. Proprioceptive joint tracking residual (||q_cmd - q_meas||).
-4. Optional latency-aware asynchronous chunk splicing (RTC-style timestamp alignment).
+1. Transit Commitment (K_cruise): preserves trajectory coherence during free-space approach;
+   disagreement is measured ONLY on the short near-term prefix (first 6 steps) with an
+   anomaly threshold to prevent approach-phase mode switching.
+2. Targeted Pre-Grasp Visual Alignment: when an upcoming gripper closure is anticipated
+   inside the active chunk at relative index t_close, schedules a targeted alignment replan
+   at max(k_min, t_close - pregrasp_lead_steps) so the wrist camera gets a fresh close-up
+   observation right before final descent & closure (bounding staleness without K=8 chatter).
+3. Grasp Commitment Lock (K_commit): once gripper closing has begun, locks back to K_commit
+   so close-and-lift executes smoothly without mid-grasp interruption, unless an extreme
+   proprioceptive tracking residual anomaly occurs.
+4. Latency-Aware Async Chunk Continuity: explicit timestamp-aligned chunk splicing for
+   simulated or real inference latency (RTC-style).
 """
 from dataclasses import dataclass, field
 import numpy as np
@@ -15,14 +23,16 @@ from jaka_vla.control import ActionLayout
 @dataclass
 class AdaptiveReplanConfig:
     k_cruise: int = 25
-    k_critical: int = 8
-    k_min: int = 4
-    gripper_lookahead: int = 20
-    gripper_delta_thresh: float = 0.12
-    gripper_active_thresh: float = 0.88
-    disagreement_thresh_rad: float = 0.06
-    tracking_residual_thresh_rad: float = 0.04
-    cooldown_steps: int = 1
+    k_critical: int = 10
+    k_commit: int = 25
+    k_min: int = 6
+    pregrasp_lead_steps: int = 8
+    gripper_close_thresh: float = 0.85
+    gripper_open_thresh: float = 0.88
+    max_pregrasp_refinements: int = 2
+    disagreement_prefix_steps: int = 6
+    disagreement_thresh_rad: float = 0.15
+    tracking_residual_thresh_rad: float = 0.08
 
 
 @dataclass
@@ -34,7 +44,7 @@ class ReplanDecision:
 
 
 class AdaptiveReplanScheduler:
-    """Selects dynamic replanning horizon K_t from deployable execution signals."""
+    """Phase-locked adaptive replanning scheduler (v2) using deployable signals only."""
 
     def __init__(self, layout: ActionLayout, config: AdaptiveReplanConfig | None = None):
         self.layout = layout
@@ -45,35 +55,58 @@ class AdaptiveReplanScheduler:
         self.steps_since_replan = 0
         self.current_k = self.cfg.k_cruise
         self.last_disagreement = 0.0
-        self.critical_countdown = 0
+        self.pregrasp_refinements_used = 0
+        self.grasp_committed = False
         self.history = []
 
-    def on_new_chunk(self, chunk: np.ndarray, disagreement_rad: float = 0.0):
-        """Update target K immediately after receiving a new action chunk."""
+    def on_new_chunk(self, chunk: np.ndarray, disagreement_rad: float = 0.0, q_measured: np.ndarray | None = None):
+        """Determine target execution horizon K_t immediately after receiving a new chunk."""
         chunk = np.asarray(chunk, dtype=np.float64)
         self.steps_since_replan = 0
         self.last_disagreement = float(disagreement_rad)
         reasons = []
 
-        if self.last_disagreement >= self.cfg.disagreement_thresh_rad:
-            reasons.append('chunk_disagreement')
-
         g_idx = self.layout.gripper_indices
-        look = min(len(chunk), self.cfg.gripper_lookahead)
-        if look > 1:
-            g_win = chunk[:look, g_idx]
-            g_span = float(np.max(g_win) - np.min(g_win))
-            g_min = float(np.min(g_win))
-            if g_span >= self.cfg.gripper_delta_thresh or g_min <= self.cfg.gripper_active_thresh:
-                reasons.append('gripper_transition_anticipated')
+        # Check current gripper openness (from measured state if available, else chunk[0])
+        g_now = (
+            float(np.min(np.asarray(q_measured, dtype=np.float64)[g_idx]))
+            if q_measured is not None
+            else float(np.min(chunk[0, g_idx]))
+        )
+        g_cmd_start = float(np.min(chunk[0, g_idx]))
 
-        if reasons:
+        # Phase 3: If gripper is already actively closing/closed, lock commitment
+        if g_now < self.cfg.gripper_open_thresh or g_cmd_start < self.cfg.gripper_close_thresh:
+            self.grasp_committed = True
+            self.current_k = self.cfg.k_commit
+            reasons.append('grasp_commit_lock')
+            return self.current_k, reasons
+
+        # If gripper reopened fully, reset commitment & refinement counter
+        if self.grasp_committed and g_now >= self.cfg.gripper_open_thresh:
+            self.grasp_committed = False
+            self.pregrasp_refinements_used = 0
+
+        # Phase 2: Anticipate upcoming gripper closure inside the K_cruise window
+        scan_len = min(len(chunk), self.cfg.k_cruise + self.cfg.pregrasp_lead_steps)
+        g_min_per_step = np.min(chunk[:scan_len, g_idx], axis=1)
+        close_indices = np.where(g_min_per_step < self.cfg.gripper_close_thresh)[0]
+
+        if len(close_indices) > 0 and self.pregrasp_refinements_used < self.cfg.max_pregrasp_refinements:
+            t_close = int(close_indices[0])
+            # Schedule ONE targeted pre-grasp alignment replan `pregrasp_lead_steps` before closure
+            if t_close > self.cfg.pregrasp_lead_steps and t_close <= self.cfg.k_cruise + self.cfg.pregrasp_lead_steps:
+                k_target = max(self.cfg.k_min, min(self.cfg.k_cruise, t_close - self.cfg.pregrasp_lead_steps))
+                if k_target < self.cfg.k_cruise:
+                    self.current_k = k_target
+                    self.pregrasp_refinements_used += 1
+                    reasons.append(f'pregrasp_align_tclose_{t_close}')
+                    return self.current_k, reasons
+
+        # Phase 1: Severe near-term disagreement anomaly only
+        if self.last_disagreement >= self.cfg.disagreement_thresh_rad:
             self.current_k = self.cfg.k_critical
-            self.critical_countdown = max(self.critical_countdown, self.cfg.cooldown_steps)
-        elif self.critical_countdown > 0:
-            self.critical_countdown -= 1
-            self.current_k = self.cfg.k_critical
-            reasons.append('critical_cooldown')
+            reasons.append('near_term_disagreement_anomaly')
         else:
             self.current_k = self.cfg.k_cruise
 
@@ -91,11 +124,14 @@ class AdaptiveReplanScheduler:
             return ReplanDecision(True, self.current_k, ['initial_or_empty'], {'steps_since_replan': self.steps_since_replan})
 
         reasons = []
-        metrics = {'steps_since_replan': self.steps_since_replan, 'current_k': self.current_k,
-                   'last_disagreement_rad': self.last_disagreement}
+        metrics = {
+            'steps_since_replan': self.steps_since_replan,
+            'current_k': self.current_k,
+            'last_disagreement_rad': self.last_disagreement,
+            'grasp_committed': self.grasp_committed,
+        }
 
-        # 1. Proprioceptive tracking residual spike (only after k_min steps to avoid chattering)
-        residual = 0.0
+        # Emergency proprioceptive tracking residual spike (only after k_min)
         if q_commanded is not None:
             j_idx = self.layout.joint_indices
             residual = float(np.max(np.abs(np.asarray(q_commanded)[j_idx] - np.asarray(q_measured)[j_idx])))
@@ -103,18 +139,7 @@ class AdaptiveReplanScheduler:
             if self.steps_since_replan >= self.cfg.k_min and residual >= self.cfg.tracking_residual_thresh_rad:
                 reasons.append('tracking_residual_spike')
 
-        # 2. Mid-chunk gripper transition entering imminent execution window
-        g_idx = self.layout.gripper_indices
-        imminent = min(len(remaining_chunk), max(self.cfg.k_critical, 6))
-        if imminent > 0 and self.steps_since_replan >= self.cfg.k_critical:
-            g_win = remaining_chunk[:imminent, g_idx]
-            g_now = np.asarray(q_measured, dtype=np.float64)[g_idx]
-            g_change = float(np.max(np.abs(g_win - g_now[None, :])))
-            metrics['imminent_gripper_change'] = g_change
-            if g_change >= self.cfg.gripper_delta_thresh:
-                reasons.append('imminent_gripper_event')
-
-        # 3. Scheduled horizon reached
+        # Scheduled phase-locked horizon reached
         if self.steps_since_replan >= self.current_k:
             reasons.append('horizon_reached')
 
@@ -128,21 +153,15 @@ class AdaptiveReplanScheduler:
 
 
 class LatencyAwareChunkContinuity:
-    """Timestamp-aligned action chunk manager with simulated/real inference latency.
+    """Timestamp-aligned action chunk manager with simulated/real inference latency."""
 
-    When inference starts at t_obs and finishes at t_obs + latency_steps:
-    - During [t_obs, t_obs + latency_steps), the robot keeps executing the previous chunk.
-    - When the new chunk arrives at t_obs + latency_steps, its prefix [0:latency_steps]
-      corresponds to already-elapsed timestamps and is discarded; new_chunk[latency_steps:]
-      is smoothly blended with remaining old predictions for the SAME future timestamps.
-    """
-
-    def __init__(self, layout: ActionLayout, blend_steps: int = 4, latency_steps: int = 0):
+    def __init__(self, layout: ActionLayout, blend_steps: int = 4, latency_steps: int = 0, disagreement_prefix_steps: int = 6):
         if latency_steps < 0:
             raise ValueError('latency_steps must be >= 0')
         self.layout = layout
         self.blend_steps = blend_steps
         self.latency_steps = int(latency_steps)
+        self.disagreement_prefix_steps = int(disagreement_prefix_steps)
         self.remaining = None
 
     def reset(self):
@@ -151,7 +170,7 @@ class LatencyAwareChunkContinuity:
     def replace(self, new_chunk: np.ndarray, latency_steps: int | None = None):
         """Splice new_chunk (predicted for t_obs) at current time t_obs + lat.
 
-        Returns: (raw_aligned, blended_aligned, blend_count, disagreement_rad)
+        Returns: (raw_aligned, blended_aligned, blend_count, near_term_disagreement_rad)
         """
         lat = self.latency_steps if latency_steps is None else int(latency_steps)
         new_arr = np.asarray(new_chunk, dtype=np.float64).copy()
@@ -166,9 +185,10 @@ class LatencyAwareChunkContinuity:
         disagreement = 0.0
         if self.remaining is not None and len(self.remaining) > 0:
             overlap = min(len(self.remaining), len(aligned))
+            prefix = min(overlap, self.disagreement_prefix_steps)
             idx = self.layout.joint_indices
-            if overlap > 0:
-                disagreement = float(np.max(np.abs(aligned[:overlap, idx] - self.remaining[:overlap, idx])))
+            if prefix > 0:
+                disagreement = float(np.max(np.abs(aligned[:prefix, idx] - self.remaining[:prefix, idx])))
             n = min(overlap, self.blend_steps)
             if n > 0:
                 weights = np.linspace(0.5, 1.0, n)[:, None]

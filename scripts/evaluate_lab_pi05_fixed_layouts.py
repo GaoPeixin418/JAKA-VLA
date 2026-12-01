@@ -37,7 +37,7 @@ def main():
         XLA_PYTHON_CLIENT_PREALLOCATE='false',WANDB_MODE='disabled',
         PYTHONPATH=':'.join(map(str,[ROOT,ROOT/'repos/openpi/src',ROOT/'repos/openpi/packages/openpi-client/src'])))
     with (run/'logs/server.log').open('w') as service_log:
-        server=subprocess.Popen(['/data/pi05-env/bin/python','-u','scripts/policy_server_pi05.py','--checkpoint',str(args.checkpoint),
+        server=subprocess.Popen(['/data/pi05-env/bin/python','-u','scripts/policy_server_pi05.py','--checkpoint',str(args.checkpoint),'--reload-output-dir',str(run/'reload_verification'),
                 '--robot-id',rig['robot_id'],'--socket',str(socket),'--noise-mode','fixed','--noise-seed','42','--connections',str(case_count),
                 *(['--observation-dir',str(run/'policy_observations')] if args.save_observations else [])],
                 cwd=ROOT,env=service_env,stdout=service_log,stderr=subprocess.STDOUT)
@@ -63,7 +63,7 @@ def main():
                     contacts=json.loads((output/f'seed_{seed}_contacts.json').read_text())
                     forbidden=[c['pair'] for c in contacts if lab_forbidden_contact(c['pair'])]
                     row={'split':'development_unseen_layouts','layout':layout,'target':target,'color':spec['objects'][target]['color'],'seed':seed,
-                         'grasp_success':result['grasp_success'],'failure_reason':result['failure_reason'],
+                         'grasp_success':result['grasp_success'],'policy_calls':result.get('policy_calls'),'steps':result.get('steps'),'failure_reason':result['failure_reason'],
                          'unintended_contacts':forbidden,'qualified_grasp_success':bool(result['grasp_success'] and not result['failure_reason'] and not forbidden),
                          'results':str(output/'results.json')}
                     report['rollouts'].append(row);print(json.dumps(row),flush=True)
