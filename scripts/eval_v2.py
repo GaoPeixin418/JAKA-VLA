@@ -57,6 +57,7 @@ def main():
     p.add_argument('--k-critical',type=int,default=8)
     p.add_argument('--k-min',type=int,default=4)
     p.add_argument('--sim-latency-steps',type=int,default=0)
+    p.add_argument('--latency-compensation',choices=['aligned','naive'],default='aligned')
     args=p.parse_args()
     args.output=ROOT/args.output
     if args.expert_hdf5:args.expert_hdf5=ROOT/args.expert_hdf5
@@ -149,7 +150,8 @@ def main():
                 if expert is not None:target=expert[min(step,len(expert)-1)]
                 else:
                     if pending_chunk is not None and step>=pending_apply_step:
-                        raw,blended,n,disagree=continuity.replace(pending_chunk,latency_steps=args.sim_latency_steps)
+                        eff_lat=args.sim_latency_steps if args.latency_compensation=='aligned' else 0
+                        raw,blended,n,disagree=continuity.replace(pending_chunk,latency_steps=eff_lat)
                         chunks.append((step,raw,blended))
                         if scheduler is not None:scheduler.on_new_chunk(blended,disagreement_rad=disagree,q_measured=obs['joint_measured']['vector'])
                         pending_chunk=None;pending_apply_step=None
@@ -251,7 +253,7 @@ def main():
                 'instruction':args.instruction,'success_scope':'full_handover','grasp_success_scope':'left_grasp_lift_hold',
                 'task_scope':args.task_scope,'complete_handover_tested':args.task_scope=='full_handover',
                 'initial_condition':initial_condition,
-                'k':args.k,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'sim_latency_steps':args.sim_latency_steps,'robot_id':args.robot_id,'rig_urdf_sha256':urdf_sha,'controller':'bounded_position_velocity_v2','sampling':mode,
+                'k':args.k,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'sim_latency_steps':args.sim_latency_steps,'latency_compensation':args.latency_compensation,'robot_id':args.robot_id,'rig_urdf_sha256':urdf_sha,'controller':'bounded_position_velocity_v2','sampling':mode,
                 'controller_limits':{key:rig[key] for key in ['joint_velocity_limit_rad_s','joint_acceleration_limit_rad_s2','gripper_rate_per_s','tracking_frequency_rad_s']},
                 'planning_calls':len(calls),'inference_seconds':calls,'tracking_joint_mae_rad':float(tracking.mean()),
                 'normalization_checks':normalization_checks,

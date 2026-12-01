@@ -16,9 +16,13 @@ def main():
     p.add_argument('--k-critical',type=int,default=8)
     p.add_argument('--k-min',type=int,default=4)
     p.add_argument('--sim-latency-steps',type=int,default=0)
+    p.add_argument('--latency-compensation',choices=['aligned','naive'],default='aligned')
+    p.add_argument('--split',choices=['development','blind_holdout'],default='development')
+    p.add_argument('--no-review-video',action='store_true')
     args=p.parse_args()
     if len(set(args.layouts))!=len(args.layouts) or len(set(args.targets))!=len(args.targets):raise ValueError('Duplicate evaluation case')
-    if any(layout<5000 or layout>=6000 for layout in args.layouts):raise ValueError('Development layouts must be reserved in [5000,6000); keep final blind layouts separate')
+    if args.split=='development' and any(layout<5000 or layout>=6000 for layout in args.layouts):raise ValueError('Development layouts must be in [5000,6000)')
+    if args.split=='blind_holdout' and any(layout<6000 or layout>=7000 for layout in args.layouts):raise ValueError('Blind holdout layouts must be in [6000,7000)')
     case_count=len(args.layouts)*len(args.targets)
     if not args.name.startswith('lab_pi05_') or not all(c.isalnum() or c=='_' for c in args.name):raise ValueError('Invalid run name')
     run=ROOT/'results'/args.name;run.mkdir(parents=True,exist_ok=False);(run/'logs').mkdir();(run/'scenes').mkdir()
@@ -26,7 +30,7 @@ def main():
     if socket.exists():raise FileExistsError(socket)
     deadline=datetime.fromisoformat(args.deadline).timestamp()
     rig=json.loads((ROOT/'configs/robots/dual_zu7_lab.json').read_text())
-    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'k_min':args.k_min,'sim_latency_steps':args.sim_latency_steps},
+    report={'checkpoint':str(args.checkpoint),'arguments':vars(args),'conditions':{'K':args.k,'H':50,'noise_seed':42,'max_steps':args.max_steps,'replan_mode':args.replan_mode,'k_critical':args.k_critical,'k_min':args.k_min,'sim_latency_steps':args.sim_latency_steps,'latency_compensation':args.latency_compensation,'split':args.split},
             'scope':'fixed unseen-layout development cohort; no final holdout; synchronous inference with simulation paused',
             'rollouts':[],'completed':False}
     import sys
@@ -50,19 +54,19 @@ def main():
             for layout in args.layouts:
                 for target in args.targets:
                     if time.time()>=deadline:break
-                    spec=scene_spec(layout,target,'development');key=f'layout_{layout}_target_{target}'
+                    spec=scene_spec(layout,target,args.split);key=f'layout_{layout}_target_{target}'
                     path=run/'scenes'/f'{key}.json';path.write_text(json.dumps(spec,indent=2)+'\n')
                     seed=60000+layout*3+target;output=run/key
                     with (run/'logs'/f'{key}.log').open('w') as log:
                         subprocess.run([str(ROOT/'envs/robotwin/bin/python'),'-u',str(CODE_ROOT/'scripts/eval_v2.py'),'--robot-id',rig['robot_id'],
                             '--rig-config','configs/robots/dual_zu7_lab.json','--scene-spec',str(path),'--seed-start',str(seed),'--episodes','1',
-                            '--socket',str(socket),'--output',str(output),'--k',str(args.k),'--replan-mode',args.replan_mode,'--k-critical',str(args.k_critical),'--k-min',str(args.k_min),'--sim-latency-steps',str(args.sim_latency_steps),'--max-steps',str(args.max_steps),'--review-video',
+                            '--socket',str(socket),'--output',str(output),'--k',str(args.k),'--replan-mode',args.replan_mode,'--k-critical',str(args.k_critical),'--k-min',str(args.k_min),'--sim-latency-steps',str(args.sim_latency_steps),'--latency-compensation',args.latency_compensation,'--max-steps',str(args.max_steps),*([] if args.no_review_video else ['--review-video']),
                             '--instruction',spec['instruction'],'--task-scope','left_grasp_lift_hold','--policy-label','pi0.5'],
                             cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,timeout=700,check=True)
                     result=json.loads((output/'results.json').read_text())[0]
                     contacts=json.loads((output/f'seed_{seed}_contacts.json').read_text())
                     forbidden=[c['pair'] for c in contacts if lab_forbidden_contact(c['pair'])]
-                    row={'split':'development_unseen_layouts','layout':layout,'target':target,'color':spec['objects'][target]['color'],'seed':seed,
+                    row={'split':'blind_holdout_unseen_layouts' if args.split=='blind_holdout' else 'development_unseen_layouts','layout':layout,'target':target,'color':spec['objects'][target]['color'],'seed':seed,
                          'grasp_success':result['grasp_success'],'policy_calls':result.get('policy_calls'),'steps':result.get('steps'),'failure_reason':result['failure_reason'],
                          'unintended_contacts':forbidden,'qualified_grasp_success':bool(result['grasp_success'] and not result['failure_reason'] and not forbidden),
                          'results':str(output/'results.json')}
